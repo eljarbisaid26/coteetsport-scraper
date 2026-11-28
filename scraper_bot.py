@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 Bot d'aspiration MDJS / Sisal Cote & Sport pour ParimatchCloud & Parimatch IA.
-Exécution ponctuelle (1 passe par lancement, pilotée par GitHub Actions / planificateur externe) :
+Exécution ponctuelle sécurisée (clés lues exclusivement via variables d'environnement) :
  - Pré-match complet & all_odds
  - Synchronisation LIVE des scores réels & minutes officielles
  - Clôture automatique des matchs terminés (FINISHED) avec score final
@@ -9,6 +9,7 @@ Exécution ponctuelle (1 passe par lancement, pilotée par GitHub Actions / plan
 
 import os
 import re
+import sys
 import time
 import logging
 import unicodedata
@@ -26,11 +27,8 @@ logger = logging.getLogger("scraper_bot")
 MDJS_API_BASE = "https://betting.sjmtech.ma/api/lettura-palinsesto-sport/palinsesto/prematch"
 IMAGE_HOST = "https://betting.sjmtech.ma"
 
-SUPABASE_URL = os.environ.get("SUPABASE_URL", "https://dorsvzoopkaqeahlniae.supabase.co")
-SUPABASE_KEY = os.environ.get(
-    "PRONO_SUPABASE_SERVICE_ROLE_KEY",
-    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRvcnN2em9vcGthcWVhaGxuaWFlIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc4ODI5MzA4NiwiZXhwIjoyMTAzODY5MDg2fQ.e4ZWFCctXkxhZ8aZZ03WqhUi8yjil5K2vBWfSfGVsKA"
-)
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip()
+SUPABASE_KEY = os.environ.get("PRONO_SUPABASE_SERVICE_ROLE_KEY", "").strip()
 
 # Mode d'exécution : "all" (défaut), "prematch", ou "live"
 SCRAPE_MODE = os.environ.get("SCRAPE_MODE", "all").strip().lower()
@@ -157,7 +155,7 @@ def normalize_batch(batch: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 def upsert_matches_to_supabase(matches_data: List[Dict[str, Any]], check_protection: bool = False) -> int:
-    if not matches_data or not SUPABASE_KEY:
+    if not matches_data or not SUPABASE_KEY or not SUPABASE_URL:
         return 0
     url = f"{SUPABASE_URL.rstrip('/')}/rest/v1/matches"
     headers = {
@@ -205,7 +203,7 @@ def upsert_matches_to_supabase(matches_data: List[Dict[str, Any]], check_protect
 
 
 def enregistrer_import_run(nb_matchs: int, nb_comps: int, duree_sec: float, statut: str = "success", err_msg: Optional[str] = None):
-    if not SUPABASE_KEY:
+    if not SUPABASE_KEY or not SUPABASE_URL:
         return
     try:
         url = f"{SUPABASE_URL.rstrip('/')}/rest/v1/import_runs"
@@ -420,12 +418,6 @@ def extraire_et_sauvegarder_prematch(driver=None) -> int:
 
 
 def extraire_livescore_sisal(ls: dict, kickoff_iso: Optional[str] = None):
-    """
-    Extrait le score réel (Home / Away) et la minute de jeu officielle Sisal.
-    Structure Sisal réelle :
-      - scoreList: [{'team1': 1, 'team2': 1, 'type': 'Current'}, {'team1': 1, 'team2': 0, 'type': 'Period1'}]
-      - playTimeMs: timestamp epoch en ms du début de la mi-temps
-    """
     if not ls or not isinstance(ls, dict):
         return None, None, None, "LIVE"
 
@@ -626,10 +618,6 @@ def synchroniser_live_et_scores(driver=None) -> int:
 
 
 def cloturer_matchs_termines(live_ids: set, session: Optional[requests.Session] = None):
-    """
-    Détecte les matchs LIVE en base qui ne sont plus dans le flux direct Sisal
-    et dont le coup d'envoi dépasse 105 minutes, pour les archiver en FINISHED via PATCH.
-    """
     try:
         url = f"{SUPABASE_URL.rstrip('/')}/rest/v1/matches"
         headers = {
@@ -684,9 +672,13 @@ def cloturer_matchs_termines(live_ids: set, session: Optional[requests.Session] 
 
 
 def executer_une_passe():
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        logger.error("[!] SUPABASE_URL ou PRONO_SUPABASE_SERVICE_ROLE_KEY manquant dans les Secrets GitHub.")
+        sys.exit(1)
+
     t_start = time.time()
     logger.info("==================================================================")
-    logger.info(f"🚀 EXÉCUTION UNIQUE DU SCRAPER (mode={SCRAPE_MODE})")
+    logger.info(f"🚀 EXÉCUTION DU SCRAPER (mode={SCRAPE_MODE})")
     logger.info("==================================================================")
 
     driver = None
@@ -694,7 +686,7 @@ def executer_une_passe():
         driver = get_or_create_driver()
         if not driver:
             logger.error("[!] Impossible de démarrer le navigateur, arrêt de la passe.")
-            return
+            sys.exit(1)
 
         if SCRAPE_MODE in ("all", "prematch"):
             try:
