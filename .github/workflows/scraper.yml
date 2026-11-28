@@ -2,18 +2,17 @@ name: Scraper Cote et Sport
 
 on:
   schedule:
-    # Exécute toutes les 15 minutes (heure UTC)
-    - cron: "*/15 * * * *"
-  # Permet aussi de lancer le script manuellement d'un clic dans l'onglet Actions
+    # Exécution automatique toutes les 5 minutes, 24h/24 (heure UTC)
+    - cron: "*/5 * * * *"
   workflow_dispatch:
 
 jobs:
   run-scraper:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
 
     steps:
-      - name: Récupérer le code du dépôt
+      - name: Récupérer le code
         uses: actions/checkout@v4
 
       - name: Installer Python
@@ -21,7 +20,7 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Installer Google Chrome et ChromeDriver
+      - name: Installer Google Chrome
         uses: browser-actions/setup-chrome@v1
         with:
           chrome: stable
@@ -31,9 +30,16 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Lancer scraper_bot.py
+      - name: Lancer le scraper (Pré-match toutes les 30 min, Live toutes les 5 min)
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           PRONO_SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.PRONO_SUPABASE_SERVICE_ROLE_KEY }}
-          SCRAPE_MODE: "all"
-        run: python scraper_bot.py
+        run: |
+          MINUTE=$(date +%-M)
+          if [ "$MINUTE" -lt 5 ] || { [ "$MINUTE" -ge 30 ] && [ "$MINUTE" -lt 35 ]; }; then
+            export SCRAPE_MODE="all"
+          else
+            export SCRAPE_MODE="live"
+          fi
+          echo "Mode sélectionné : $SCRAPE_MODE (minute UTC : $MINUTE)"
+          python scraper_bot.py
