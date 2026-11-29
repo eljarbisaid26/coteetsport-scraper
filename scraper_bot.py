@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-Bot d'aspiration MDJS / Sisal Cote & Sport pour ParimatchCloud & Parimatch IA.
-Adapté à GitHub Actions (exécution unitaire via --mode / SCRAPER_MODE)
-et compatible Termux (mode continu via --mode loop ou sans argument).
+Bot d'aspiration MDJS / Sisal Cote & Sport pour GitHub Actions (et compatible Termux).
+Exécute une passe unitaire (--mode all / prematch / live) ou une boucle (--mode loop).
 """
 
 import os
@@ -32,17 +31,16 @@ START_PAGE_URL = "https://www.coteetsport.ma/cote-sport/sport/football"
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
 SUPABASE_KEY = os.environ.get("PRONO_SUPABASE_SERVICE_ROLE_KEY", "").strip()
 
-# Intervalles du planificateur (en secondes, pour le mode boucle 24/24)
-PREMATCH_INTERVAL_SEC = 30 * 60   # 30 minutes
-LIVE_INTERVAL_SEC = 30            # 30 secondes
-DRIVER_RECYCLE_SEC = 6 * 3600     # Recyclage mémoire toutes les 6 heures
+PREMATCH_INTERVAL_SEC = 30 * 60
+LIVE_INTERVAL_SEC = 30
+DRIVER_RECYCLE_SEC = 6 * 3600
 
 _GLOBAL_DRIVER = None
 _DRIVER_START_TIME = 0
 _SCORES_CACHE: Dict[str, tuple] = {}
 
 
-def human_pause(min_sec: float = 0.8, max_sec: float = 1.8) -> None:
+def human_pause(min_sec: float = 0.7, max_sec: float = 1.6) -> None:
     time.sleep(random.uniform(min_sec, max_sec))
 
 
@@ -166,7 +164,6 @@ def get_or_create_driver(force_restart=False):
 
 
 def normalize_batch(batch: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Garantit que tous les dictionnaires d'un lot ont exactement les mêmes clés pour éviter l'erreur PGRST102."""
     if not batch:
         return []
     all_keys = set()
@@ -216,8 +213,7 @@ def upsert_matches_to_supabase(matches_data: List[Dict[str, Any]], check_protect
     saved = 0
     chunk_size = 50
     for i in range(0, len(payloads), chunk_size):
-        chunk = payloads[i:i + chunk_size]
-        norm_chunk = normalize_batch(chunk)
+        norm_chunk = normalize_batch(payloads[i:i + chunk_size])
         try:
             r = requests.post(f"{url}?on_conflict=sisal_id", headers=headers, json=norm_chunk, timeout=30)
             if r.status_code in [200, 201, 204]:
@@ -315,11 +311,11 @@ def extraire_et_sauvegarder_prematch(driver=None) -> int:
 
     total_matches = []
     total_markets_count = 0
-    batch_size = 5
-    empty_batches = 0
+    batch_size = 4
+    first_probe_logged = False
 
     fetch_batch_script = """
-    const [keys, base, done] = arguments;
+    const [keys, base, logProbe, done] = arguments;
     (async () => {
         const CATEGORY_RULES = [
             [/MI-?TEMPS|1ERE|2EME|1ÈRE|2ÈME|HALFTIME/i, "Mi-temps"],
@@ -335,14 +331,20 @@ def extraire_et_sauvegarder_prematch(driver=None) -> int:
             return "Autres";
         }
 
-        const results = await Promise.all(keys.map(async (k) => {
+        let probe = null;
+        const results = await Promise.all(keys.map(async (k, idx) => {
             try {
-                const r = await fetch(`${base}/schedaManifestazione/0/${k}?deep=true`, {
+                const url = `${base}/schedaManifestazione/0/${k}?deep=true`;
+                const r = await fetch(url, {
                     headers: { 'Accept': 'application/json, text/plain, */*' },
                     credentials: 'include'
                 });
-                if (!r.ok) return [];
-                const j = await r.json();
+                const txt = await r.text();
+                if (logProbe && idx === 0) {
+                    probe = `HTTP=${r.status} len=${txt.length} sample=${txt.slice(0, 180)}`;
+                }
+                if (!r.ok || !txt) return [];
+                const j = JSON.parse(txt);
                 if (!j) return [];
 
                 const evs = {};
@@ -410,11 +412,14 @@ def extraire_et_sauvegarder_prematch(driver=None) -> int:
                 }
                 return compMatches;
             } catch (e) {
+                if (logProbe && idx === 0) {
+                    probe = `ERR=${e.toString()}`;
+                }
                 return [];
             }
         }));
 
-        done(results.flat());
+        done({ matches: results.flat(), probe });
     })();
     """
 
@@ -422,15 +427,16 @@ def extraire_et_sauvegarder_prematch(driver=None) -> int:
         chunk = manifestations[i:i + batch_size]
         keys = [c["key"] for c in chunk]
         try:
-            ev_list = driver.execute_async_script(fetch_batch_script, keys, MDJS_API_BASE) or []
+            payload = driver.execute_async_script(fetch_batch_script, keys, MDJS_API_BASE, not first_probe_logged) or {}
         except Exception as e:
             logger.warning(f"⚠️ Erreur lot {i}: {e}")
-            ev_list = []
+            payload = {}
 
-        if not ev_list:
-            empty_batches += 1
-        else:
-            empty_batches = 0
+        if not first_probe_logged and payload.get("probe"):
+            logger.info(f"  [DEBUG fiche] {payload.get('probe')}")
+            first_probe_logged = True
+
+        ev_list = payload.get("matches") or []
 
         for ev in ev_list:
             cod_avv = ev["id"]
@@ -463,13 +469,9 @@ def extraire_et_sauvegarder_prematch(driver=None) -> int:
                 },
                 "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             })
+
         logger.info(f"  Progression : {min(i + batch_size, len(manifestations))}/{len(manifestations)} ligues ({len(total_matches)} matchs préparés)")
-
-        if len(total_matches) == 0 and empty_batches >= 3:
-            logger.warning("⚠️ [PRÉ-MATCH] 0 match sur les 3 premiers lots (blocage IP ou filtre Akamai). Arrêt anticipé.")
-            break
-
-        human_pause(0.8, 1.6)
+        human_pause(0.6, 1.4)
 
     saved = upsert_matches_to_supabase(total_matches, check_protection=True)
     elapsed = round(time.time() - t0, 2)
@@ -738,8 +740,7 @@ def cloturer_matchs_termines(live_ids: set, session: Optional[requests.Session] 
             if sid not in live_ids:
                 ko = row.get("kickoff") or ""
                 try:
-                    clean_ko = ko.replace("Z", "+00:00")
-                    ko_ts = datetime.fromisoformat(clean_ko).timestamp()
+                    ko_ts = datetime.fromisoformat(ko.replace("Z", "+00:00")).timestamp()
                 except Exception:
                     ko_ts = now_ts
 
@@ -797,14 +798,12 @@ def boucle_principale_24h():
     logger.info("==================================================================")
 
     get_or_create_driver()
-
     last_prematch_time = 0
     last_live_time = 0
 
     try:
         while True:
             now = time.time()
-
             if _DRIVER_START_TIME and (now - _DRIVER_START_TIME) > DRIVER_RECYCLE_SEC:
                 logger.info("♻️ Recyclage préventif de ChromeDriver...")
                 get_or_create_driver(force_restart=True)
@@ -827,7 +826,6 @@ def boucle_principale_24h():
                     last_live_time = time.time()
 
             time.sleep(1)
-
     except KeyboardInterrupt:
         logger.info("\n🛑 Arrêt manuel demandé (Ctrl+C).")
     finally:
@@ -840,10 +838,9 @@ def main():
     parser.add_argument(
         "--mode",
         choices=["all", "prematch", "live", "loop"],
-        default=None,
-        help="Mode d'exécution : 'all' (pré-match + live), 'prematch', 'live', ou 'loop' (boucle continue 24/24)"
+        default=None
     )
-    args, unknown = parser.parse_known_args()
+    args, _ = parser.parse_known_args()
 
     mode = (args.mode or os.environ.get("SCRAPER_MODE") or os.environ.get("SCRAPE_MODE") or "").strip().lower()
     if not mode and len(sys.argv) > 1 and sys.argv[1] in ["all", "prematch", "live", "loop"]:
@@ -853,7 +850,6 @@ def main():
         logger.error("[!] Variables d'environnement SUPABASE_URL ou PRONO_SUPABASE_SERVICE_ROLE_KEY manquantes.")
         sys.exit(1)
 
-    # Si lancé dans GitHub Actions sans mode explicite, on fait une passe live unique
     if not mode and os.environ.get("GITHUB_ACTIONS") == "true":
         mode = "live"
 
