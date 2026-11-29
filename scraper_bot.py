@@ -1,16 +1,15 @@
 # -*- coding: utf-8 -*-
 """
-Bot d'aspiration MDJS / Sisal Cote & Sport pour ParimatchCloud & Parimatch IA.
-Exécution ponctuelle sécurisée (clés lues exclusivement via variables d'environnement) :
- - Pré-match complet & all_odds
- - Synchronisation LIVE des scores réels & minutes officielles
- - Clôture automatique des matchs terminés (FINISHED) avec score final
+Bot d'aspiration MDJS / Sisal Cote & Sport adapté à GitHub Actions.
+Exécute une passe unique selon SCRAPE_MODE ("all" ou "live") :
+ - Pré-match complet & all_odds (exécuté aux minutes 0 et 30)
+ - Synchronisation LIVE des scores & clôture des matchs terminés (toutes les 5 min)
 """
 
 import os
 import re
-import sys
 import time
+import random
 import logging
 import unicodedata
 from datetime import datetime, timezone
@@ -20,21 +19,23 @@ import requests
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%H:%M:%S"
+    datefmt="%H:%M:%S",
 )
 logger = logging.getLogger("scraper_bot")
 
 MDJS_API_BASE = "https://betting.sjmtech.ma/api/lettura-palinsesto-sport/palinsesto/prematch"
 IMAGE_HOST = "https://betting.sjmtech.ma"
+START_PAGE_URL = "https://www.coteetsport.ma/cote-sport/sport/football"
 
-SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip()
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
 SUPABASE_KEY = os.environ.get("PRONO_SUPABASE_SERVICE_ROLE_KEY", "").strip()
+SCRAPE_MODE = os.environ.get("SCRAPE_MODE", "live").strip().lower()
 
-# Mode d'exécution : "all" (défaut), "prematch", ou "live"
-SCRAPE_MODE = os.environ.get("SCRAPE_MODE", "all").strip().lower()
-
-_GLOBAL_DRIVER = None
 _SCORES_CACHE: Dict[str, tuple] = {}
+
+
+def human_pause(min_sec: float = 0.8, max_sec: float = 2.0) -> None:
+    time.sleep(random.uniform(min_sec, max_sec))
 
 
 def parse_kickoff(raw_date) -> str:
@@ -82,16 +83,7 @@ def absolute_url(path: Optional[str]) -> Optional[str]:
     return f"{IMAGE_HOST}{path if path.startswith('/') else '/' + path}"
 
 
-def get_or_create_driver(force_restart: bool = False):
-    global _GLOBAL_DRIVER
-    if not force_restart and _GLOBAL_DRIVER is not None:
-        try:
-            _ = _GLOBAL_DRIVER.title
-            return _GLOBAL_DRIVER
-        except Exception:
-            logger.warning("⚠️ Session ChromeDriver interrompue, redémarrage...")
-            quit_driver()
-
+def create_driver():
     from selenium import webdriver
     from selenium.webdriver.chrome.options import Options
     from selenium.webdriver.chrome.service import Service
@@ -101,51 +93,49 @@ def get_or_create_driver(force_restart: bool = False):
     opts.add_argument("--no-sandbox")
     opts.add_argument("--disable-dev-shm-usage")
     opts.add_argument("--disable-gpu")
-    opts.add_argument("--disable-web-security")
     opts.add_argument("--disable-blink-features=AutomationControlled")
-    opts.add_argument("--window-size=1280,1800")
-    opts.add_argument("user-agent=Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36")
+    opts.add_argument("--window-size=1366,768")
+    opts.add_argument("--lang=fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7")
+    opts.add_experimental_option("excludeSwitches", ["enable-automation"])
+    opts.add_experimental_option("useAutomationExtension", False)
+    opts.add_argument(
+        "user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
     opts.page_load_strategy = "eager"
 
-    termux_driver = "/data/data/com.termux/files/usr/bin/chromedriver"
     driver_binary = None
-    if os.path.exists(termux_driver):
-        driver_binary = termux_driver
+    for p in ["/usr/bin/chromedriver", "/usr/local/bin/chromedriver", "/usr/lib/chromium-browser/chromedriver"]:
+        if os.path.exists(p):
+            driver_binary = p
+            break
+
+    if driver_binary:
+        logger.info(f"🔧 Utilisation ChromeDriver : {driver_binary}")
+        driver = webdriver.Chrome(service=Service(executable_path=driver_binary), options=opts)
     else:
-        for p in ["/usr/bin/chromedriver", "/usr/local/bin/chromedriver", "/usr/lib/chromium-browser/chromedriver"]:
-            if os.path.exists(p):
-                driver_binary = p
-                break
+        driver = webdriver.Chrome(options=opts)
 
-    try:
-        if driver_binary:
-            logger.info(f"🔧 Utilisation ChromeDriver : {driver_binary}")
-            _GLOBAL_DRIVER = webdriver.Chrome(service=Service(executable_path=driver_binary), options=opts)
-        else:
-            _GLOBAL_DRIVER = webdriver.Chrome(options=opts)
-        _GLOBAL_DRIVER.set_script_timeout(90)
-        logger.info("🌐 Connexion à Cote & Sport MDJS...")
-        _GLOBAL_DRIVER.get("https://www.coteetsport.ma/cote-sport/sport/football")
-        time.sleep(3)
-        return _GLOBAL_DRIVER
-    except Exception as e:
-        logger.error(f"[!] Échec d'initialisation ChromeDriver: {e}")
-        _GLOBAL_DRIVER = None
-        return None
+    driver.execute_cdp_cmd(
+        "Page.addScriptToEvaluateOnNewDocument",
+        {
+            "source": """
+                Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+                Object.defineProperty(navigator, 'languages', { get: () => ['fr-FR', 'fr', 'en-US'] });
+                window.chrome = window.chrome || { runtime: {} };
+            """
+        },
+    )
+    driver.set_script_timeout(90)
+    driver.set_page_load_timeout(35)
 
-
-def quit_driver():
-    global _GLOBAL_DRIVER
-    if _GLOBAL_DRIVER is not None:
-        try:
-            _GLOBAL_DRIVER.quit()
-        except Exception:
-            pass
-        _GLOBAL_DRIVER = None
+    logger.info("🌐 Connexion à Cote & Sport MDJS...")
+    driver.get(START_PAGE_URL)
+    human_pause(3.5, 5.5)
+    return driver
 
 
 def normalize_batch(batch: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Garantit que tous les dictionnaires d'un lot ont exactement les mêmes clés pour éviter l'erreur PGRST102."""
     if not batch:
         return []
     all_keys = set()
@@ -154,15 +144,15 @@ def normalize_batch(batch: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return [{k: item.get(k, None) for k in all_keys} for item in batch]
 
 
-def upsert_matches_to_supabase(matches_data: List[Dict[str, Any]], check_protection: bool = False) -> int:
-    if not matches_data or not SUPABASE_KEY or not SUPABASE_URL:
+def upsert_matches_to_supabase(matches_data: List[Dict[str, Any]], check_protection=False) -> int:
+    if not matches_data or not SUPABASE_KEY:
         return 0
-    url = f"{SUPABASE_URL.rstrip('/')}/rest/v1/matches"
+    url = f"{SUPABASE_URL}/rest/v1/matches"
     headers = {
         "apikey": SUPABASE_KEY,
         "Authorization": f"Bearer {SUPABASE_KEY}",
         "Content-Type": "application/json",
-        "Prefer": "resolution=merge-duplicates"
+        "Prefer": "resolution=merge-duplicates",
     }
 
     payloads = []
@@ -189,8 +179,7 @@ def upsert_matches_to_supabase(matches_data: List[Dict[str, Any]], check_protect
     saved = 0
     chunk_size = 50
     for i in range(0, len(payloads), chunk_size):
-        chunk = payloads[i:i + chunk_size]
-        norm_chunk = normalize_batch(chunk)
+        norm_chunk = normalize_batch(payloads[i:i + chunk_size])
         try:
             r = requests.post(f"{url}?on_conflict=sisal_id", headers=headers, json=norm_chunk, timeout=30)
             if r.status_code in [200, 201, 204]:
@@ -202,15 +191,15 @@ def upsert_matches_to_supabase(matches_data: List[Dict[str, Any]], check_protect
     return saved
 
 
-def enregistrer_import_run(nb_matchs: int, nb_comps: int, duree_sec: float, statut: str = "success", err_msg: Optional[str] = None):
-    if not SUPABASE_KEY or not SUPABASE_URL:
+def enregistrer_import_run(nb_matchs: int, nb_comps: int, duree_sec: float, statut="success", err_msg=None):
+    if not SUPABASE_KEY:
         return
     try:
-        url = f"{SUPABASE_URL.rstrip('/')}/rest/v1/import_runs"
+        url = f"{SUPABASE_URL}/rest/v1/import_runs"
         headers = {
             "apikey": SUPABASE_KEY,
             "Authorization": f"Bearer {SUPABASE_KEY}",
-            "Content-Type": "application/json"
+            "Content-Type": "application/json",
         }
         payload = {
             "status": statut,
@@ -218,25 +207,24 @@ def enregistrer_import_run(nb_matchs: int, nb_comps: int, duree_sec: float, stat
             "competitions_count": nb_comps,
             "duration_seconds": duree_sec,
             "error_message": err_msg,
-            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
         requests.post(url, headers=headers, json=payload, timeout=10)
     except Exception:
         pass
 
 
-def extraire_et_sauvegarder_prematch(driver=None) -> int:
+def extraire_et_sauvegarder_prematch(driver) -> int:
     t0 = time.time()
-    driver = driver or get_or_create_driver()
-    if not driver:
-        return 0
-
     logger.info("⚽ [PRÉ-MATCH] Début de l'aspiration des compétitions et cotes...")
 
     tree_script = """
     const [base, done] = arguments;
-    fetch(`${base}/alberaturaPrematch`, { headers: { 'Accept': 'application/json' } })
-        .then(r => r.json())
+    fetch(`${base}/alberaturaPrematch`, {
+        headers: { 'Accept': 'application/json, text/plain, */*' },
+        credentials: 'include'
+    })
+        .then(r => r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status)))
         .then(data => done({ ok: true, data }))
         .catch(err => done({ ok: false, error: err.toString() }));
     """
@@ -244,11 +232,10 @@ def extraire_et_sauvegarder_prematch(driver=None) -> int:
         res = driver.execute_async_script(tree_script, MDJS_API_BASE) or {}
     except Exception as e:
         logger.error(f"[!] Erreur script arbre: {e}")
-        get_or_create_driver(force_restart=True)
         return 0
 
     if not res.get("ok") or not res.get("data"):
-        logger.error("[!] Impossible de charger l'arbre des compétitions.")
+        logger.error(f"[!] Impossible de charger l'arbre des compétitions : {res.get('error')}")
         enregistrer_import_run(0, 0, time.time() - t0, statut="failed", err_msg="Échec alberaturaPrematch")
         return 0
 
@@ -269,7 +256,7 @@ def extraire_et_sauvegarder_prematch(driver=None) -> int:
                     "logo": absolute_url(m.get("urlIcona") or m.get("urlIcon")),
                     "country": country,
                     "country_logo": absolute_url(country_logo),
-                    "is_international": is_intl
+                    "is_international": is_intl,
                 }
 
     counts = alberatura.get("eventsNumberByManifestazioneTutti") or {}
@@ -278,7 +265,8 @@ def extraire_et_sauvegarder_prematch(driver=None) -> int:
 
     total_matches = []
     total_markets_count = 0
-    batch_size = 5
+    batch_size = 3
+    consecutive_empty_batches = 0
 
     fetch_batch_script = """
     const [keys, base, done] = arguments;
@@ -300,7 +288,10 @@ def extraire_et_sauvegarder_prematch(driver=None) -> int:
         const cleanMatches = [];
         for (const k of keys) {
             try {
-                const r = await fetch(`${base}/schedaManifestazione/0/${k}?deep=true`, { headers: { 'Accept': 'application/json' } });
+                const r = await fetch(`${base}/schedaManifestazione/0/${k}?deep=true`, {
+                    headers: { 'Accept': 'application/json, text/plain, */*' },
+                    credentials: 'include'
+                });
                 if (!r.ok) continue;
                 const j = await r.json();
                 if (!j) continue;
@@ -379,6 +370,11 @@ def extraire_et_sauvegarder_prematch(driver=None) -> int:
             logger.warning(f"⚠️ Erreur lot {i}: {e}")
             ev_list = []
 
+        if not ev_list:
+            consecutive_empty_batches += 1
+        else:
+            consecutive_empty_batches = 0
+
         for ev in ev_list:
             cod_avv = ev["id"]
             item = comps.get(ev["comp_key"]) or {}
@@ -404,11 +400,21 @@ def extraire_et_sauvegarder_prematch(driver=None) -> int:
                     "event_key": ev.get("key"),
                     "match_slug": f"{slugify(home)}-vs-{slugify(away)}",
                     "duo_image": build_duo_image(cod_avv),
-                    "markets_available": len(markets)
+                    "markets_available": len(markets),
                 },
-                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             })
+
         logger.info(f"  Progression : {min(i + batch_size, len(manifestations))}/{len(manifestations)} ligues ({len(total_matches)} matchs préparés)")
+
+        # Si les 4 premiers lots (12 ligues) ne retournent aucun match, stop rapide pour éviter un blocage prolongé
+        if len(total_matches) == 0 and consecutive_empty_batches >= 4:
+            logger.warning("⚠️ [PRÉ-MATCH] 0 match sur les premiers lots (blocage IP hors Maroc ou filtre Akamai). Arrêt anticipé.")
+            break
+
+        human_pause(1.2, 2.6)
+        if (i // batch_size + 1) % 6 == 0:
+            human_pause(3.5, 6.0)
 
     saved = upsert_matches_to_supabase(total_matches, check_protection=True)
     elapsed = round(time.time() - t0, 2)
@@ -417,7 +423,7 @@ def extraire_et_sauvegarder_prematch(driver=None) -> int:
     return saved
 
 
-def extraire_livescore_sisal(ls: dict, kickoff_iso: Optional[str] = None):
+def extraire_livescore_sisal(ls: dict, kickoff_iso: str = None):
     if not ls or not isinstance(ls, dict):
         return None, None, None, "LIVE"
 
@@ -453,11 +459,7 @@ def extraire_livescore_sisal(ls: dict, kickoff_iso: Optional[str] = None):
         minute_str = "MT"
     elif play_time_ms and isinstance(play_time_ms, (int, float)) and play_time_ms > 0:
         now_ms = int(time.time() * 1000)
-        if play_time_ms > 1e11:
-            elapsed_min = max(0, int((now_ms - play_time_ms) / 60000))
-        else:
-            elapsed_min = max(0, int(play_time_ms / 60000))
-
+        elapsed_min = max(0, int((now_ms - play_time_ms) / 60000)) if play_time_ms > 1e11 else max(0, int(play_time_ms / 60000))
         if has_period1:
             total_min = 45 + elapsed_min
             minute_str = f"90+{total_min - 90}'" if total_min > 90 else f"{total_min}'"
@@ -465,40 +467,28 @@ def extraire_livescore_sisal(ls: dict, kickoff_iso: Optional[str] = None):
             total_min = elapsed_min
             minute_str = f"45+{total_min - 45}'" if total_min > 45 else f"{max(1, total_min)}'"
     else:
-        if kickoff_iso:
-            try:
-                dt_ko = datetime.fromisoformat(kickoff_iso.replace("Z", "+00:00"))
-                diff_min = int((datetime.now(timezone.utc) - dt_ko).total_seconds() / 60)
-                if 0 <= diff_min <= 45:
-                    minute_str = f"{max(1, diff_min)}'"
-                elif 45 < diff_min <= 60:
-                    minute_str = "MT"
-                elif 60 < diff_min <= 110:
-                    minute_str = f"{diff_min - 15}'"
-                else:
-                    minute_str = "LIVE"
-            except Exception:
-                minute_str = "LIVE"
-        else:
-            minute_str = "LIVE"
+        minute_str = "LIVE"
 
     return score_home, score_away, final_score, minute_str
 
 
-def synchroniser_live_et_scores(driver=None) -> int:
+def synchroniser_live_et_scores(driver) -> int:
     global _SCORES_CACHE
-    driver = driver or get_or_create_driver()
-    if not driver:
-        return 0
 
     script = """
     const [done] = arguments;
     (async () => {
         try {
-            const tree = await fetch('https://betting.sjmtech.ma/api/lettura-palinsesto-sport/palinsesto/live/alberatura').then(r => r.json());
+            const tree = await fetch('https://betting.sjmtech.ma/api/lettura-palinsesto-sport/palinsesto/live/alberatura', {
+                headers: { 'Accept': 'application/json, text/plain, */*' },
+                credentials: 'include'
+            }).then(r => r.json());
             let topScores = {};
             try {
-                const top = await fetch('https://betting.sjmtech.ma/api/lettura-palinsesto-sport/palinsesto/live/v1/top-match?offerId=0').then(r => r.json());
+                const top = await fetch('https://betting.sjmtech.ma/api/lettura-palinsesto-sport/palinsesto/live/v1/top-match?offerId=0', {
+                    headers: { 'Accept': 'application/json, text/plain, */*' },
+                    credentials: 'include'
+                }).then(r => r.json());
                 (function walk(node) {
                     if (!node || typeof node !== 'object') return;
                     if (Array.isArray(node)) { node.forEach(walk); return; }
@@ -528,14 +518,13 @@ def synchroniser_live_et_scores(driver=None) -> int:
     now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     updated_count = 0
 
-    url = f"{SUPABASE_URL.rstrip('/')}/rest/v1/matches"
+    url = f"{SUPABASE_URL}/rest/v1/matches"
     headers = {
         "apikey": SUPABASE_KEY,
         "Authorization": f"Bearer {SUPABASE_KEY}",
         "Content-Type": "application/json",
-        "Prefer": "return=representation"
+        "Prefer": "return=representation",
     }
-
     session = requests.Session()
 
     for ev_id, ev in ev_map.items():
@@ -551,7 +540,6 @@ def synchroniser_live_et_scores(driver=None) -> int:
 
         ls = top_scores.get(cod_avv) or ev.get("livescore") or {}
         ko_live = parse_kickoff(ev.get("data") or ev.get("startDate") or now_iso)
-
         score_home, score_away, final_score, minute_str = extraire_livescore_sisal(ls, ko_live)
 
         if score_home is not None and score_away is not None:
@@ -568,12 +556,12 @@ def synchroniser_live_et_scores(driver=None) -> int:
             "raw": {
                 "live_minute": minute_str,
                 "duo_image": build_duo_image(cod_avv),
-                "is_live": True
-            }
+                "is_live": True,
+            },
         }
 
         try:
-            r_patch = session.patch(f"{url}?sisal_id=eq.{cod_avv}", headers=headers, json=patch_payload, timeout=5)
+            r_patch = session.patch(f"{url}?sisal_id=eq.{cod_avv}", headers=headers, json=patch_payload, timeout=8)
             if r_patch.status_code in [200, 204] and r_patch.json():
                 updated_count += 1
             else:
@@ -593,18 +581,18 @@ def synchroniser_live_et_scores(driver=None) -> int:
                     "raw": {
                         "live_minute": minute_str,
                         "duo_image": build_duo_image(cod_avv),
-                        "is_live": True
-                    }
+                        "is_live": True,
+                    },
                 }
                 r_ins = session.post(
                     url,
                     headers={
                         "apikey": SUPABASE_KEY,
                         "Authorization": f"Bearer {SUPABASE_KEY}",
-                        "Content-Type": "application/json"
+                        "Content-Type": "application/json",
                     },
                     json=insert_payload,
-                    timeout=5
+                    timeout=8,
                 )
                 if r_ins.status_code in [200, 201]:
                     updated_count += 1
@@ -612,18 +600,17 @@ def synchroniser_live_et_scores(driver=None) -> int:
             logger.warning(f"⚠️ Erreur sync match {cod_avv}: {e}")
 
     logger.info(f"🔴 [LIVE] {updated_count} matchs actualisés ({len(live_ids)} actifs dans le flux)")
-
     cloturer_matchs_termines(live_ids, session)
     return updated_count
 
 
 def cloturer_matchs_termines(live_ids: set, session: Optional[requests.Session] = None):
     try:
-        url = f"{SUPABASE_URL.rstrip('/')}/rest/v1/matches"
+        url = f"{SUPABASE_URL}/rest/v1/matches"
         headers = {
             "apikey": SUPABASE_KEY,
             "Authorization": f"Bearer {SUPABASE_KEY}",
-            "Content-Type": "application/json"
+            "Content-Type": "application/json",
         }
         sess = session or requests.Session()
         r = sess.get(f"{url}?status=eq.LIVE&select=sisal_id,kickoff,score_home,score_away", headers=headers, timeout=10)
@@ -640,8 +627,7 @@ def cloturer_matchs_termines(live_ids: set, session: Optional[requests.Session] 
             if sid not in live_ids:
                 ko = row.get("kickoff") or ""
                 try:
-                    clean_ko = ko.replace("Z", "+00:00")
-                    ko_ts = datetime.fromisoformat(clean_ko).timestamp()
+                    ko_ts = datetime.fromisoformat(ko.replace("Z", "+00:00")).timestamp()
                 except Exception:
                     ko_ts = now_ts
 
@@ -649,18 +635,16 @@ def cloturer_matchs_termines(live_ids: set, session: Optional[requests.Session] 
                     sh = row.get("score_home")
                     sa = row.get("score_away")
                     score_str = f"{sh} - {sa}" if (sh is not None and sa is not None) else "Terminé"
-
-                    patch_payload = {
-                        "status": "FINISHED",
-                        "final_score": score_str,
-                        "finished_at": now_iso,
-                        "updated_at": now_iso
-                    }
                     patch_r = sess.patch(
                         f"{url}?sisal_id=eq.{sid}",
                         headers=headers,
-                        json=patch_payload,
-                        timeout=10
+                        json={
+                            "status": "FINISHED",
+                            "final_score": score_str,
+                            "finished_at": now_iso,
+                            "updated_at": now_iso,
+                        },
+                        timeout=10,
                     )
                     if patch_r.status_code in [200, 204]:
                         nb_closed += 1
@@ -671,39 +655,33 @@ def cloturer_matchs_termines(live_ids: set, session: Optional[requests.Session] 
         logger.warning(f"⚠️ Erreur lors de la clôture des matchs: {e}")
 
 
-def executer_une_passe():
-    if not SUPABASE_URL or not SUPABASE_KEY:
-        logger.error("[!] SUPABASE_URL ou PRONO_SUPABASE_SERVICE_ROLE_KEY manquant dans les Secrets GitHub.")
-        sys.exit(1)
-
-    t_start = time.time()
+def run_once() -> None:
+    t0 = time.time()
     logger.info("==================================================================")
     logger.info(f"🚀 EXÉCUTION DU SCRAPER (mode={SCRAPE_MODE})")
     logger.info("==================================================================")
 
+    if not SUPABASE_URL.startswith("https://") or not SUPABASE_KEY:
+        logger.error("[!] SUPABASE_URL ou PRONO_SUPABASE_SERVICE_ROLE_KEY manquant.")
+        raise SystemExit(1)
+
     driver = None
     try:
-        driver = get_or_create_driver()
-        if not driver:
-            logger.error("[!] Impossible de démarrer le navigateur, arrêt de la passe.")
-            sys.exit(1)
-
-        if SCRAPE_MODE in ("all", "prematch"):
-            try:
-                extraire_et_sauvegarder_prematch(driver)
-            except Exception as e:
-                logger.error(f"[!] Erreur cycle pré-match: {e}")
-
-        if SCRAPE_MODE in ("all", "live"):
-            try:
-                synchroniser_live_et_scores(driver)
-            except Exception as e:
-                logger.error(f"[!] Erreur cycle live: {e}")
-
+        driver = create_driver()
+        if SCRAPE_MODE == "all":
+            extraire_et_sauvegarder_prematch(driver)
+            human_pause(1.5, 3.0)
+        synchroniser_live_et_scores(driver)
+        elapsed = round(time.time() - t0, 2)
+        logger.info(f"✓ Passe terminée en {elapsed}s.")
     finally:
-        quit_driver()
-        logger.info(f"✓ Passe terminée en {round(time.time() - t_start, 2)}s (navigateur fermé).")
+        if driver is not None:
+            try:
+                driver.quit()
+            except Exception:
+                pass
+        logger.info("Navigateur fermé.")
 
 
 if __name__ == "__main__":
-    executer_une_passe()
+    run_once()
