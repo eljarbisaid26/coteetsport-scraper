@@ -1,0 +1,37 @@
+name: Scraper Live MDJS (5 min)
+
+on:
+  schedule:
+    # Exécution automatique toutes les 5 minutes
+    - cron: '*/5 * * * *'
+  workflow_dispatch: # Permet aussi de lancer manuellement
+
+jobs:
+  scrape-live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Récupérer le code
+        uses: actions/checkout@v4
+
+      - name: Installer Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Installer Google Chrome & ChromeDriver
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y chromium-browser chromium-chromedriver
+
+      - name: Installer les dépendances Python
+        run: |
+          pip install --upgrade pip
+          pip install requests selenium
+
+      - name: Exécuter la mise à jour LIVE
+        env:
+          PRONO_SUPABASE_URL: ${{ secrets.PRONO_SUPABASE_URL }}
+          PRONO_SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.PRONO_SUPABASE_SERVICE_ROLE_KEY }}
+        run: python scraper_bot.py --mode live
