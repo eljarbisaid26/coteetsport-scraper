@@ -1,45 +1,30 @@
-name: Scraper Cote et Sport
+name: Scraper MDJS
 
 on:
   schedule:
-    # Exécution automatique toutes les 5 minutes, 24h/24 (heure UTC)
-    - cron: "*/5 * * * *"
+    # Live toutes les 5 minutes
+    - cron: '*/5 * * * *'
+    # Pré-match toutes les 30 minutes
+    - cron: '*/30 * * * *'
   workflow_dispatch:
 
 jobs:
-  run-scraper:
+  scrape:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-
     steps:
-      - name: Récupérer le code
-        uses: actions/checkout@v4
-
-      - name: Installer Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-
-      - name: Installer Google Chrome
-        uses: browser-actions/setup-chrome@v1
-        with:
-          chrome: stable
-
-      - name: Installer les dépendances Python
+          python-version: '3.11'
+      
+      - name: Installer les dépendances
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          sudo apt-get update
+          sudo apt-get install -y chromium-chromedriver
+          pip install requests selenium
 
-      - name: Lancer le scraper (Pré-match toutes les 30 min, Live toutes les 5 min)
+      - name: Exécuter le scraping
         env:
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           PRONO_SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.PRONO_SUPABASE_SERVICE_ROLE_KEY }}
-        run: |
-          MINUTE=$(date +%-M)
-          if [ "$MINUTE" -lt 5 ] || { [ "$MINUTE" -ge 30 ] && [ "$MINUTE" -lt 35 ]; }; then
-            export SCRAPE_MODE="all"
-          else
-            export SCRAPE_MODE="live"
-          fi
-          echo "Mode sélectionné : $SCRAPE_MODE (minute UTC : $MINUTE)"
-          python scraper_bot.py
+          PRONO_SUPABASE_URL: ${{ secrets.PRONO_SUPABASE_URL }}
+        run: python scraper_bot.py --mode all
