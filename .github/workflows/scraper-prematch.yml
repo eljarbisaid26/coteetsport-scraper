@@ -1,0 +1,37 @@
+name: Scraper Pré-match & Cotes MDJS (30 min)
+
+on:
+  schedule:
+    # Exécution automatique toutes les 30 minutes
+    - cron: '*/30 * * * *'
+  workflow_dispatch: # Permet aussi de lancer manuellement
+
+jobs:
+  scrape-prematch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Récupérer le code
+        uses: actions/checkout@v4
+
+      - name: Installer Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Installer Google Chrome & ChromeDriver
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y chromium-browser chromium-chromedriver
+
+      - name: Installer les dépendances Python
+        run: |
+          pip install --upgrade pip
+          pip install requests selenium
+
+      - name: Exécuter le scraping complet
+        env:
+          PRONO_SUPABASE_URL: ${{ secrets.PRONO_SUPABASE_URL }}
+          PRONO_SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.PRONO_SUPABASE_SERVICE_ROLE_KEY }}
+        run: python scraper_bot.py --mode all
